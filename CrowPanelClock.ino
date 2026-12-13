@@ -707,12 +707,29 @@ void drawCountdown(const struct tm &t) {
 
   canvas.setTextDatum(middle_center);
   canvas.loadFont(FONT_MEDIUM);
-  outlinedString(days == 0 ? "Retirement day!" : "Days until retirement", 400, 70, TFT_WHITE);
-  outlinedString(retirementText(), 400, 385, 0xC618);
+  outlinedString(days == 0 ? "Retirement day!" : "Days until retirement", 400, 58, TFT_WHITE);
+  outlinedString(retirementText(), 400, 352, 0xC618);
 
   canvas.setTextDatum(baseline_center);
   canvas.loadFont(FONT_TIME);                  // large smooth digits
-  outlinedString(String(days), 400, 300, TFT_CYAN, 3);
+  outlinedString(String(days), 400, 280, TFT_CYAN, 3);
+
+  // progress bar under the date, with "% complete" written in the middle
+  time_t start = startY ? dateAt(startY, startM, startD) : 0;
+  time_t end = dateAt(retY, retM, retD);
+  if (startY && end > start) {
+    double frac = constrain(difftime(time(nullptr), start) / difftime(end, start), 0.0, 1.0);
+    const int BX = 100, BY = 392, BW = 600, BH = 48;
+    canvas.fillRoundRect(BX - 3, BY - 3, BW + 6, BH + 6, BH / 2 + 3, TFT_BLACK);
+    canvas.fillRoundRect(BX, BY, BW, BH, BH / 2, 0x2124);
+    int fw = (int)(BW * frac);
+    if (fw > BH) canvas.fillRoundRect(BX, BY, fw, BH, BH / 2, 0x0480);   // darker green so the text reads
+    char pct[24];
+    snprintf(pct, sizeof pct, "%.1f%% complete", frac * 100.0);
+    canvas.setTextDatum(middle_center);
+    canvas.loadFont(FONT_SMALL);
+    outlinedString(pct, 400, BY + BH / 2, TFT_WHITE);
+  }
   canvas.unloadFont();
 }
 
