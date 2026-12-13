@@ -3,6 +3,9 @@
 // Upload speed 460800 (921600 fails on this board's USB chip).
 // The clock starts at the time the sketch was compiled, so upload right after compiling.
 
+#include <SD.h>      // before LovyanGFX so it can draw images from files
+#include <SPI.h>
+#include <vector>
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include <lgfx/v1/platforms/esp32s3/Panel_RGB.hpp>
@@ -67,11 +70,11 @@ public:
 };
 
 LGFX tft;
-LGFX_Sprite face(&tft);
+LGFX_Sprite canvas(&tft);   // clock screens are drawn here, then shown in one go
+LGFX_Sprite bg(&tft);       // the current photo, already dimmed
 
-const int SZ = 480;
-const int CX = SZ / 2;
-const int CY = SZ / 2;
+const int CX = 400;
+const int CY = 240;
 const int R  = 228;
 
 // Screens cycled by tapping. The countdown is shown at startup.
@@ -81,7 +84,6 @@ int lastMin = -1;
 bool wasTouched = false;
 int lastSec = -1;
 bool needRedraw = true;
-bool screenCleared = true;   // screen was wiped; static parts (gear) need drawing
 
 enum Screen { SCREEN_CLOCK, SCREEN_SETTINGS, SCREEN_DATE, SCREEN_WIFI, SCREEN_KEYBOARD };
 Screen screen = SCREEN_CLOCK;
@@ -155,29 +157,173 @@ void drawHand(float deg, float len, float tail, float width, uint16_t color) {
   int x1, y1, x0, y0;
   polar(deg, len, x1, y1);
   polar(deg + 180, tail, x0, y0);
-  face.drawWideLine(x0, y0, x1, y1, width, color);
+  canvas.drawWideLine(x0, y0, x1, y1, width, color);
+}
+
+// ---------- photo background from the SD card ----------
+const int SD_MOSI = 11, SD_MISO = 13, SD_SCK = 12, SD_CS = 10;   // from Elecrow's SD example
+const uint32_t PHOTO_EVERY_MS = 10UL * 60 * 1000;               // new random photo every 10 minutes
+SPIClass sdSpi(FSPI);
+bool sdOk = false;
+std::vector<String> photos;
+String photoName = "";
+uint32_t lastPhotoMs = 0;
+
+bool hasExt(const String& n, const char* e) {
+  String l = n; l.toLowerCase();
+  return l.endsWith(e);
+}
+
+void findPhotos(const char* dir, int depth) {
+  File d = SD.open(dir);
+  if (!d || !d.isDirectory()) return;
+  for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+    String name = f.name();                     // name only, no folder
+    String path = String(dir) + (strcmp(dir, "/") ? "/" : "") + name;
+    if (name.startsWith(".")) { f.close(); continue; }   // macOS "._" files, hidden folders
+    if (f.isDirectory()) {
+      f.close();
+      if (depth < 4) findPhotos(path.c_str(), depth + 1);
+      continue;
+    }
+    if (hasExt(name, ".jpg") || hasExt(name, ".jpeg") || hasExt(name, ".png") || hasExt(name, ".bmp"))
+      photos.push_back(path);
+    f.close();
+  }
+  d.close();
+}
+
+void startSD() {
+  sdSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  sdOk = SD.begin(SD_CS, sdSpi, 40000000);
+  if (!sdOk) { Serial.println("sd: no card found"); return; }
+  Serial.printf("sd: card %llu MB\n", SD.cardSize() / (1024 * 1024));
+  findPhotos("/", 0);
+  Serial.printf("sd: %d photos found\n", (int)photos.size());
+  for (int i = 0; i < (int)photos.size() && i < 5; i++) Serial.printf("sd:   %s\n", photos[i].c_str());
+}
+
+uint16_t be16(const uint8_t* b) { return (b[0] << 8) | b[1]; }
+
+// Image width/height from the file header. For JPEG, progressive files are refused
+// (the decoder can't draw them).
+bool photoSize(const String& path, int& w, int& h, bool& progressive) {
+  progressive = false;
+  File f = SD.open(path);
+  if (!f) return false;
+  uint8_t b[32];
+  bool ok = false;
+  if (hasExt(path, ".png")) {
+    if (f.read(b, 24) == 24) { w = (b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19];
+                               h = (b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]; ok = true; }
+  } else if (hasExt(path, ".bmp")) {
+    if (f.read(b, 26) == 26) { w = *(int32_t*)(b + 18); h = abs(*(int32_t*)(b + 22)); ok = true; }
+  } else {                                           // JPEG: walk the markers to the frame header
+    if (f.read(b, 2) == 2 && b[0] == 0xFF && b[1] == 0xD8) {
+      while (f.available()) {
+        int c = f.read();
+        if (c != 0xFF) continue;
+        int m = f.read();
+        while (m == 0xFF) m = f.read();
+        if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
+        if (f.read(b, 2) != 2) break;
+        int len = be16(b);
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+          if (f.read(b, 5) != 5) break;
+          h = be16(b + 1); w = be16(b + 3);
+          progressive = (m == 0xC2 || m == 0xC6 || m == 0xCA || m == 0xCE);
+          ok = true;
+          break;
+        }
+        f.seek(f.position() + len - 2);
+      }
+    }
+  }
+  f.close();
+  return ok && w > 0 && h > 0;
+}
+
+// Darken the photo so white text stays readable on top of it. pct = brightness kept.
+void dimSprite(LGFX_Sprite& s, int pct) {
+  uint16_t* p = (uint16_t*)s.getBuffer();
+  int n = s.width() * s.height();
+  for (int i = 0; i < n; i++) {
+    uint16_t c = __builtin_bswap16(p[i]);             // sprite stores RGB565 byte-swapped
+    int r = ((c >> 11) & 0x1F) * pct / 100, g = ((c >> 5) & 0x3F) * pct / 100, b = (c & 0x1F) * pct / 100;
+    p[i] = __builtin_bswap16((r << 11) | (g << 5) | b);
+  }
+}
+
+// Darken a circle of the canvas (behind the analog dial).
+void dimCircle(LGFX_Sprite& s, int cx, int cy, int r, int pct) {
+  uint16_t* p = (uint16_t*)s.getBuffer();
+  int W = s.width();
+  for (int y = cy - r; y <= cy + r; y++) {
+    int dx = (int)sqrtf((float)(r * r - (y - cy) * (y - cy)));
+    uint16_t* row = p + y * W;
+    for (int x = cx - dx; x <= cx + dx; x++) {
+      uint16_t c = __builtin_bswap16(row[x]);
+      int rr = ((c >> 11) & 0x1F) * pct / 100, g = ((c >> 5) & 0x3F) * pct / 100, b = (c & 0x1F) * pct / 100;
+      row[x] = __builtin_bswap16((rr << 11) | (g << 5) | b);
+    }
+  }
+}
+
+// Pick a random photo, scale it to fill the screen (cropping the edges) and dim it.
+bool loadRandomPhoto() {
+  lastPhotoMs = millis();
+  if (!sdOk || photos.empty()) return false;
+  for (int tries = 0; tries < 6; tries++) {
+    const String& path = photos[esp_random() % photos.size()];
+    int w, h; bool prog;
+    if (!photoSize(path, w, h, prog)) { Serial.printf("photo: can't read %s\n", path.c_str()); continue; }
+    if (prog) { Serial.printf("photo: skipping progressive JPEG %s\n", path.c_str()); continue; }
+    float z = max(800.0f / w, 480.0f / h);
+    uint32_t t0 = millis();
+    bg.fillScreen(TFT_BLACK);
+    bool ok;
+    if (hasExt(path, ".png"))      ok = bg.drawPngFile(SD, path.c_str(), 0, 0, 800, 480, 0, 0, z, z, middle_center);
+    else if (hasExt(path, ".bmp")) ok = bg.drawBmpFile(SD, path.c_str(), 0, 0, 800, 480, 0, 0, z, z, middle_center);
+    else                           ok = bg.drawJpgFile(SD, path.c_str(), 0, 0, 800, 480, 0, 0, z, z, middle_center);
+    Serial.printf("photo: %s %dx%d %s in %lu ms\n", path.c_str(), w, h, ok ? "shown" : "FAILED", millis() - t0);
+    if (!ok) continue;
+    dimSprite(bg, 55);
+    photoName = path;
+    return true;
+  }
+  bg.fillScreen(TFT_BLACK);
+  return false;
+}
+
+// Text with a dark outline, readable on any photo.
+void outlinedString(const String& s, int x, int y, uint16_t color, int d = 2) {
+  canvas.setTextColor(TFT_BLACK);
+  for (int dx = -d; dx <= d; dx += d)
+    for (int dy = -d; dy <= d; dy += d)
+      if (dx || dy) canvas.drawString(s, x + dx, y + dy);
+  canvas.setTextColor(color);
+  canvas.drawString(s, x, y);
 }
 
 void drawAnalog(const struct tm &t) {
-  face.fillScreen(TFT_BLACK);
-  face.fillCircle(CX, CY, R + 8, 0x4208);
-  face.fillCircle(CX, CY, R, 0x0841);
+  dimCircle(canvas, CX, CY, R, 45);            // darker dial on top of the photo
+  canvas.drawCircle(CX, CY, R + 4, 0x8410);
+  canvas.drawCircle(CX, CY, R + 5, 0x8410);
 
   for (int i = 0; i < 60; i++) {
     int x0, y0, x1, y1;
     bool hour = (i % 5 == 0);
     polar(i * 6, R - (hour ? 22 : 10), x0, y0);
     polar(i * 6, R - 2, x1, y1);
-    face.drawWideLine(x0, y0, x1, y1, hour ? 3 : 1, hour ? TFT_WHITE : 0x8410);
+    canvas.drawWideLine(x0, y0, x1, y1, hour ? 3 : 1, hour ? TFT_WHITE : 0xC618);
   }
 
-  face.setTextDatum(middle_center);
-  face.setTextColor(TFT_WHITE);
-  face.setTextSize(3);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextSize(3);
   for (int h = 1; h <= 12; h++) {
     int x, y;
     polar(h * 30, R - 48, x, y);
-    face.drawString(String(h), x, y);
+    outlinedString(String(h), x, y, TFT_WHITE, 1);
   }
 
   float sec  = t.tm_sec;
@@ -188,10 +334,8 @@ void drawAnalog(const struct tm &t) {
   drawHand(min * 6,   170, 14, 5, TFT_CYAN);
   drawHand(sec * 6,   190, 30, 2, TFT_RED);
 
-  face.fillCircle(CX, CY, 9, TFT_RED);
-  face.fillCircle(CX, CY, 4, TFT_BLACK);
-
-  face.pushSprite(&tft, (800 - SZ) / 2, 0);
+  canvas.fillCircle(CX, CY, 9, TFT_RED);
+  canvas.fillCircle(CX, CY, 4, TFT_BLACK);
 }
 
 void drawDigital(const struct tm &t) {
@@ -201,32 +345,25 @@ void drawDigital(const struct tm &t) {
   strftime(dateStr, sizeof(dateStr), "%A, %B %d, %Y", &t);
   const char* tstr = timeStr[0] == '0' ? timeStr + 1 : timeStr;
 
-  tft.fillRect(0, 110, 800, 130, TFT_BLACK);
-  tft.setTextDatum(middle_center);
-  tft.setTextColor(TFT_CYAN);
-  tft.setTextSize(11);
-  tft.drawString(tstr, 400, 175);
-
-  tft.fillRect(0, 250, 800, 50, TFT_BLACK);
-  tft.setTextColor(TFT_ORANGE);
-  tft.setTextSize(5);
-  tft.drawString(ampm, 400, 275);
-
-  tft.fillRect(0, 320, 800, 70, TFT_BLACK);
-  tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(4);
-  tft.drawString(dateStr, 400, 355);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextSize(11);
+  outlinedString(tstr, 400, 175, TFT_CYAN, 3);
+  canvas.setTextSize(5);
+  outlinedString(ampm, 400, 275, TFT_ORANGE);
+  canvas.setTextSize(4);
+  outlinedString(dateStr, 400, 355, TFT_WHITE);
 }
 
-void drawGear(int cx, int cy, int r, uint16_t color, uint16_t bg) {
+void drawGear(int cx, int cy, int r, uint16_t color) {
+  canvas.fillCircle(cx, cy, r + 4, TFT_BLACK);        // dark backing so it shows on photos
   for (int i = 0; i < 8; i++) {                 // 8 teeth
     float a = i * 45 * M_PI / 180.0f;
     int x0 = cx + (int)roundf((r * 0.55f) * cosf(a)), y0 = cy + (int)roundf((r * 0.55f) * sinf(a));
     int x1 = cx + (int)roundf(r * cosf(a)),          y1 = cy + (int)roundf(r * sinf(a));
-    tft.drawWideLine(x0, y0, x1, y1, r * 0.42f, color);
+    canvas.drawWideLine(x0, y0, x1, y1, r * 0.42f, color);
   }
-  tft.fillCircle(cx, cy, (int)(r * 0.75f), color);  // body
-  tft.fillCircle(cx, cy, (int)(r * 0.32f), bg);     // hole
+  canvas.fillCircle(cx, cy, (int)(r * 0.75f), color);  // body
+  canvas.fillCircle(cx, cy, (int)(r * 0.32f), TFT_BLACK);   // hole
 }
 
 bool inRect(int x, int y, int rx, int ry, int rw, int rh, int pad = 0) {
@@ -426,42 +563,36 @@ time_t dateAt(int y, int m, int d) {
 }
 
 void drawNotSet(const char* msg = nullptr) {
-  tft.setTextDatum(middle_center);
-  tft.setFont(&fonts::FreeSans18pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(0x8410);
-  tft.drawString(msg ? msg : "Set your Target Date in Settings", 400, 220);
-  tft.setFont(&fonts::Font0);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSans18pt7b);
+  canvas.setTextSize(1);
+  outlinedString(msg ? msg : "Set your Target Date in Settings", 400, 220, 0xC618);
+  canvas.setFont(&fonts::Font0);
 }
 
 void drawCountdown(const struct tm &t) {
-  tft.fillRect(0, 0, 800, 420, TFT_BLACK);
   if (!retY) { drawNotSet(); return; }
   time_t today = dateAt(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
   long days = lround(difftime(dateAt(retY, retM, retD), today) / 86400.0);
   if (days < 0) days = 0;
   Serial.printf("countdown: %ld days\n", days);
 
-  tft.setTextDatum(middle_center);
-  tft.setFont(&fonts::FreeSans18pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(TFT_WHITE);
-  tft.drawString(days == 0 ? "Retirement day!" : "Days until retirement", 400, 70);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSans18pt7b);
+  canvas.setTextSize(1);
+  outlinedString(days == 0 ? "Retirement day!" : "Days until retirement", 400, 70, TFT_WHITE);
 
-  tft.setFont(&fonts::Font8);               // large numeric font
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_CYAN);
-  tft.drawString(String(days), 400, 225);
+  canvas.setFont(&fonts::Font8);               // large numeric font
+  canvas.setTextSize(2);
+  outlinedString(String(days), 400, 225, TFT_CYAN, 3);
 
-  tft.setFont(&fonts::FreeSans12pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(0x8410);
-  tft.drawString(retirementText(), 400, 375);
-  tft.setFont(&fonts::Font0);
+  canvas.setFont(&fonts::FreeSans12pt7b);
+  canvas.setTextSize(1);
+  outlinedString(retirementText(), 400, 375, 0xC618);
+  canvas.setFont(&fonts::Font0);
 }
 
 void drawPercent(const struct tm &t) {
-  tft.fillRect(0, 0, 800, 420, TFT_BLACK);
   if (!retY || !startY) { drawNotSet(!startY && retY ? "Set your Date started in Settings" : nullptr); return; }
   time_t end = dateAt(retY, retM, retD);
   time_t start = dateAt(startY, startM, startD);
@@ -473,45 +604,43 @@ void drawPercent(const struct tm &t) {
   double yearsDone = frac * totalYears;
   Serial.printf("progress: %.2f%%, %.2f of %.2f years\n", frac * 100, yearsDone, totalYears);
 
-  tft.setTextDatum(middle_center);
-  tft.setFont(&fonts::FreeSans18pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(TFT_WHITE);
-  tft.drawString("Career complete", 400, 60);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSans18pt7b);
+  canvas.setTextSize(1);
+  outlinedString("Career complete", 400, 60, TFT_WHITE);
 
   // big number + a separate "%" (the numeric font has no % sign)
   char num[12];
   snprintf(num, sizeof num, "%.1f", frac * 100.0);
-  tft.setFont(&fonts::Font8);
-  tft.setTextSize(2);
-  int w = tft.textWidth(num);
-  tft.setFont(&fonts::FreeSansBold24pt7b);
-  tft.setTextSize(2);
-  int pw = tft.textWidth("%");
+  canvas.setFont(&fonts::Font8);
+  canvas.setTextSize(2);
+  int w = canvas.textWidth(num);
+  canvas.setFont(&fonts::FreeSansBold24pt7b);
+  canvas.setTextSize(2);
+  int pw = canvas.textWidth("%");
   int x0 = 400 - (w + 10 + pw) / 2;
-  tft.setTextDatum(middle_left);
-  tft.setFont(&fonts::Font8);
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_GREEN);
-  tft.drawString(num, x0, 195);
-  tft.setFont(&fonts::FreeSansBold24pt7b);
-  tft.setTextSize(2);
-  tft.drawString("%", x0 + w + 10, 210);
+  canvas.setTextDatum(middle_left);
+  canvas.setFont(&fonts::Font8);
+  canvas.setTextSize(2);
+  outlinedString(num, x0, 195, TFT_GREEN, 3);
+  canvas.setFont(&fonts::FreeSansBold24pt7b);
+  canvas.setTextSize(2);
+  outlinedString("%", x0 + w + 10, 210, TFT_GREEN, 3);
 
   // progress bar
   const int BX = 100, BY = 300, BW = 600, BH = 34;
-  tft.fillRoundRect(BX, BY, BW, BH, BH / 2, 0x2124);
+  canvas.fillRoundRect(BX - 3, BY - 3, BW + 6, BH + 6, BH / 2 + 3, TFT_BLACK);
+  canvas.fillRoundRect(BX, BY, BW, BH, BH / 2, 0x2124);
   int fw = (int)(BW * frac);
-  if (fw > BH) tft.fillRoundRect(BX, BY, fw, BH, BH / 2, TFT_GREEN);
+  if (fw > BH) canvas.fillRoundRect(BX, BY, fw, BH, BH / 2, TFT_GREEN);
 
   char yrs[40];
   snprintf(yrs, sizeof yrs, "%.1f of %.1f years", yearsDone, totalYears);
-  tft.setTextDatum(middle_center);
-  tft.setFont(&fonts::FreeSans18pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(0x8410);
-  tft.drawString(yrs, 400, 375);
-  tft.setFont(&fonts::Font0);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSans18pt7b);
+  canvas.setTextSize(1);
+  outlinedString(yrs, 400, 375, 0xC618);
+  canvas.setFont(&fonts::Font0);
 }
 
 // ---------- Wi-Fi screen ----------
@@ -778,15 +907,13 @@ uint32_t nextRepeat = 0;
 
 void goToClock() {
   screen = SCREEN_CLOCK;
-  tft.fillScreen(TFT_BLACK);
-  screenCleared = true;
   needRedraw = true;
 }
 
 void handlePress(int x, int y) {
   if (screen == SCREEN_CLOCK) {
     if (inGear(x, y)) { screen = SCREEN_SETTINGS; drawSettings(); }
-    else { view = (view + 1) % VIEW_COUNT; tft.fillScreen(TFT_BLACK); screenCleared = true; needRedraw = true; }
+    else { view = (view + 1) % VIEW_COUNT; needRedraw = true; }
   } else if (screen == SCREEN_SETTINGS) {
     if (inBack(x, y)) goToClock();
     else if (inRect(x, y, ROW_X, BRI_Y, ROW_W, BRI_H)) { draggingSlider = true; setBrightnessFromX(x); }
@@ -867,9 +994,14 @@ void setup() {
   applyBrightness();
   tft.fillScreen(TFT_BLACK);
 
-  face.setPsram(true);
-  face.setColorDepth(16);
-  face.createSprite(SZ, SZ);
+  for (LGFX_Sprite* sp : {&canvas, &bg}) {      // two full screens in PSRAM
+    sp->setPsram(true);
+    sp->setColorDepth(16);
+    if (!sp->createSprite(800, 480)) Serial.println("sprite: out of memory");
+  }
+  bg.fillScreen(TFT_BLACK);
+  startSD();
+  loadRandomPhoto();
 
   setClockFromBuild();
   startWifiTime();
@@ -899,6 +1031,7 @@ void loop() {
       timeSynced ? "synced from internet" : "from compile time");
     time_t n = time(nullptr); char b[32]; strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", localtime(&n));
     Serial.printf("status: clock reads %s\n", b);
+    Serial.printf("status: sd %s, %d photos, showing %s\n", sdOk ? "ok" : "missing", (int)photos.size(), photoName.length() ? photoName.c_str() : "none");
   }
 
   time_t nowT = time(nullptr);
@@ -906,18 +1039,21 @@ void loop() {
   localtime_r(&nowT, &t);
   bool slowView = view == VIEW_COUNTDOWN || view == VIEW_PERCENT;   // only change slowly
   bool due = slowView ? t.tm_min != lastMin : t.tm_sec != lastSec;
+  if (screen == SCREEN_CLOCK && millis() - lastPhotoMs > PHOTO_EVERY_MS) {
+    loadRandomPhoto();
+    needRedraw = true;
+  }
   if (screen == SCREEN_CLOCK && (needRedraw || due)) {
     lastSec = t.tm_sec;
     lastMin = t.tm_min;
     needRedraw = false;
+    bg.pushSprite(&canvas, 0, 0);              // start from the photo
     if (view == VIEW_COUNTDOWN) drawCountdown(t);
     else if (view == VIEW_PERCENT) drawPercent(t);
     else if (view == VIEW_DIGITAL) drawDigital(t);
     else drawAnalog(t);
-    if (screenCleared) {
-      drawGear(GEAR_X, GEAR_Y, GEAR_R, 0x8410, TFT_BLACK);
-      screenCleared = false;
-    }
+    drawGear(GEAR_X, GEAR_Y, GEAR_R, 0xC618);
+    canvas.pushSprite(&tft, 0, 0);
   }
   delay(20);
 }
