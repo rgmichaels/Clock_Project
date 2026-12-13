@@ -162,12 +162,13 @@ void drawHand(float deg, float len, float tail, float width, uint16_t color) {
 
 // ---------- photo background from the SD card ----------
 const int SD_MOSI = 11, SD_MISO = 13, SD_SCK = 12, SD_CS = 10;   // from Elecrow's SD example
-const uint32_t PHOTO_EVERY_MS = 10UL * 60 * 1000;               // new random photo every 10 minutes
+// Refresh button, bottom left: shows another random photo
+const int REFRESH_X = 28, REFRESH_Y = 452, REFRESH_R = 13;
 SPIClass sdSpi(FSPI);
 bool sdOk = false;
 std::vector<String> photos;
 String photoName = "";
-uint32_t lastPhotoMs = 0;
+int photoDay = -1;        // day of year the photo was picked; a new one comes at midnight
 
 bool hasExt(const String& n, const char* e) {
   String l = n; l.toLowerCase();
@@ -271,7 +272,8 @@ void dimCircle(LGFX_Sprite& s, int cx, int cy, int r, int pct) {
 
 // Pick a random photo, scale it to fill the screen (cropping the edges) and dim it.
 bool loadRandomPhoto() {
-  lastPhotoMs = millis();
+  time_t n = time(nullptr); struct tm lt; localtime_r(&n, &lt);
+  photoDay = lt.tm_yday;
   if (!sdOk || photos.empty()) return false;
   for (int tries = 0; tries < 6; tries++) {
     const String& path = photos[esp_random() % photos.size()];
@@ -368,6 +370,16 @@ void drawGear(int cx, int cy, int r, uint16_t color) {
 
 bool inRect(int x, int y, int rx, int ry, int rw, int rh, int pad = 0) {
   return x >= rx - pad && x < rx + rw + pad && y >= ry - pad && y < ry + rh + pad;
+}
+
+bool inRefresh(int x, int y) { return x <= REFRESH_X + 45 && y >= REFRESH_Y - 45; }
+
+// Circular arrow (refresh) icon.
+void drawRefresh(LovyanGFX& d, int cx, int cy, int r, uint16_t color) {
+  d.fillCircle(cx, cy, r + 4, TFT_BLACK);                    // dark backing so it shows on photos
+  d.fillArc(cx, cy, r - 3, r, 60, 360, color);              // ring with a gap at the lower right
+  int ax = cx + r - 1;                                       // arrowhead at 3 o'clock, pointing down
+  d.fillTriangle(ax - 6, cy - 1, ax + 6, cy - 1, ax, cy + 7, color);
 }
 
 bool inGear(int x, int y) {        // hit area bigger than the icon, for a fingertip
@@ -913,6 +925,11 @@ void goToClock() {
 void handlePress(int x, int y) {
   if (screen == SCREEN_CLOCK) {
     if (inGear(x, y)) { screen = SCREEN_SETTINGS; drawSettings(); }
+    else if (inRefresh(x, y)) {
+      drawRefresh(tft, REFRESH_X, REFRESH_Y, REFRESH_R, TFT_CYAN);   // lit while the photo loads
+      loadRandomPhoto();
+      needRedraw = true;
+    }
     else { view = (view + 1) % VIEW_COUNT; needRedraw = true; }
   } else if (screen == SCREEN_SETTINGS) {
     if (inBack(x, y)) goToClock();
@@ -1039,7 +1056,7 @@ void loop() {
   localtime_r(&nowT, &t);
   bool slowView = view == VIEW_COUNTDOWN || view == VIEW_PERCENT;   // only change slowly
   bool due = slowView ? t.tm_min != lastMin : t.tm_sec != lastSec;
-  if (screen == SCREEN_CLOCK && millis() - lastPhotoMs > PHOTO_EVERY_MS) {
+  if (screen == SCREEN_CLOCK && t.tm_yday != photoDay) {    // midnight: new photo
     loadRandomPhoto();
     needRedraw = true;
   }
@@ -1053,6 +1070,7 @@ void loop() {
     else if (view == VIEW_DIGITAL) drawDigital(t);
     else drawAnalog(t);
     drawGear(GEAR_X, GEAR_Y, GEAR_R, 0xC618);
+    drawRefresh(canvas, REFRESH_X, REFRESH_Y, REFRESH_R, 0xC618);
     canvas.pushSprite(&tft, 0, 0);
   }
   delay(20);
