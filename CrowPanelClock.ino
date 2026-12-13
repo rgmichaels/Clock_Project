@@ -1,4 +1,5 @@
 // CrowPanel 7.0" (DIS08070H, v3.0) analog/digital clock. Tap the screen to switch.
+// Smooth (anti-aliased) Inter fonts live in clock_fonts.h, in this same folder.
 // Board settings: ESP32S3 Dev Module, PSRAM: OPI, Flash 4MB, Partition: Huge APP,
 // Upload speed 460800 (921600 fails on this board's USB chip).
 // The clock starts at the time the sketch was compiled, so upload right after compiling.
@@ -19,6 +20,10 @@
 #include <Preferences.h>
 #include <esp_sntp.h>
 #include "secrets.h"
+#include "clock_fonts.h"   // smooth fonts
+
+// The large smooth digits need ~11 KB of stack per glyph while drawing; the default loop stack is 8 KB.
+SET_LOOP_TASK_STACK_SIZE(32 * 1024);
 
 const char* TZ_INFO = "EST5EDT,M3.2.0,M11.1.0";
 
@@ -72,6 +77,7 @@ public:
 LGFX tft;
 LGFX_Sprite canvas(&tft);   // clock screens are drawn here, then shown in one go
 LGFX_Sprite bg(&tft);       // the current photo, already dimmed
+LGFX_Sprite dialBg(&tft);   // photo + analog dial (ticks, numerals), rebuilt when the photo changes
 
 const int CX = 400;
 const int CY = 240;
@@ -85,7 +91,7 @@ bool wasTouched = false;
 int lastSec = -1;
 bool needRedraw = true;
 
-enum Screen { SCREEN_CLOCK, SCREEN_SETTINGS, SCREEN_DATE, SCREEN_WIFI, SCREEN_KEYBOARD };
+enum Screen { SCREEN_CLOCK, SCREEN_SETTINGS, SCREEN_DATE, SCREEN_WIFI, SCREEN_KEYBOARD, SCREEN_OPTIONS };
 Screen screen = SCREEN_CLOCK;
 
 // Gear button, bottom right
@@ -103,10 +109,23 @@ bool pickingStart = false;            // date picker is editing Date started (el
 int pickY, pickM, pickD;              // date being edited in the picker
 String wifiSsid, wifiPass;            // saved network (defaults from secrets.h)
 volatile bool timeSynced = false;
+volatile time_t lastSyncT = 0;        // when the internet time last arrived
+bool sweep = true;                    // smooth sweeping second hand, or ticking
+bool use24h = false;                  // 24-hour digital clock
+uint32_t lastFrameMs = 0;
 
 void onTimeSync(struct timeval *tv) {
   timeSynced = true;
+  lastSyncT = tv ? tv->tv_sec : time(nullptr);
   Serial.println("internet time received");
+}
+
+// Smooth font in roughly the old built-in sizes: 2 small, 3 normal, 4 large, 5 title.
+void useFont(LovyanGFX& d, int size) {
+  d.unloadFont();
+  if (size <= 3) d.loadFont(FONT_SMALL);
+  else           d.loadFont(FONT_MEDIUM);
+  d.setTextSize(size == 2 || size == 4 ? 0.75f : 1.0f);
 }
 
 // Connect in the background; the clock keeps running from compile time until then.
@@ -153,11 +172,19 @@ void polar(float deg, float r, int &x, int &y) {
   y = CY - (int)roundf(r * cosf(a));
 }
 
-void drawHand(float deg, float len, float tail, float width, uint16_t color) {
-  int x1, y1, x0, y0;
-  polar(deg, len, x1, y1);
-  polar(deg + 180, tail, x0, y0);
-  canvas.drawWideLine(x0, y0, x1, y1, width, color);
+void polarF(float deg, float r, float &x, float &y) {
+  float a = deg * M_PI / 180.0f;
+  x = CX + r * sinf(a);
+  y = CY - r * cosf(a);
+}
+
+// Tapered, anti-aliased hand with a thin dark edge so it shows on the dial.
+void drawHand(float deg, float len, float tail, float wBase, float wTip, uint16_t color) {
+  float x1, y1, x0, y0;
+  polarF(deg, len, x1, y1);
+  polarF(deg + 180, tail, x0, y0);
+  canvas.drawWedgeLine(x0, y0, x1, y1, wBase / 2 + 1.5f, wTip / 2 + 1.5f, TFT_BLACK);
+  canvas.drawWedgeLine(x0, y0, x1, y1, wBase / 2, wTip / 2, color);
 }
 
 // ---------- photo background from the SD card ----------
@@ -274,7 +301,7 @@ void dimCircle(LGFX_Sprite& s, int cx, int cy, int r, int pct) {
 bool loadRandomPhoto() {
   time_t n = time(nullptr); struct tm lt; localtime_r(&n, &lt);
   photoDay = lt.tm_yday;
-  if (!sdOk || photos.empty()) return false;
+  if (!sdOk || photos.empty()) { buildDialBg(); return false; }
   for (int tries = 0; tries < 6; tries++) {
     const String& path = photos[esp_random() % photos.size()];
     int w, h; bool prog;
@@ -291,69 +318,79 @@ bool loadRandomPhoto() {
     if (!ok) continue;
     dimSprite(bg, 55);
     photoName = path;
+    buildDialBg();
     return true;
   }
   bg.fillScreen(TFT_BLACK);
+  buildDialBg();
   return false;
 }
 
 // Text with a dark outline, readable on any photo.
-void outlinedString(const String& s, int x, int y, uint16_t color, int d = 2) {
-  canvas.setTextColor(TFT_BLACK);
+void outlinedOn(LGFX_Sprite& sp, const String& s, int x, int y, uint16_t color, int d = 2) {
+  sp.setTextColor(TFT_BLACK);
   for (int dx = -d; dx <= d; dx += d)
     for (int dy = -d; dy <= d; dy += d)
-      if (dx || dy) canvas.drawString(s, x + dx, y + dy);
-  canvas.setTextColor(color);
-  canvas.drawString(s, x, y);
+      if (dx || dy) sp.drawString(s, x + dx, y + dy);
+  sp.setTextColor(color);
+  sp.drawString(s, x, y);
+}
+void outlinedString(const String& s, int x, int y, uint16_t color, int d = 2) {
+  outlinedOn(canvas, s, x, y, color, d);
 }
 
-void drawAnalog(const struct tm &t) {
-  dimCircle(canvas, CX, CY, R, 45);            // darker dial on top of the photo
-  canvas.drawCircle(CX, CY, R + 4, 0x8410);
-  canvas.drawCircle(CX, CY, R + 5, 0x8410);
-
+// The parts of the analog face that only change with the photo: drawn once into dialBg.
+void buildDialBg() {
+  bg.pushSprite(&dialBg, 0, 0);
+  dimCircle(dialBg, CX, CY, R, 45);            // darker dial on top of the photo
+  dialBg.drawCircle(CX, CY, R + 4, 0x8410);
+  dialBg.drawCircle(CX, CY, R + 5, 0x8410);
   for (int i = 0; i < 60; i++) {
-    int x0, y0, x1, y1;
+    float x0, y0, x1, y1;
     bool hour = (i % 5 == 0);
-    polar(i * 6, R - (hour ? 22 : 10), x0, y0);
-    polar(i * 6, R - 2, x1, y1);
-    canvas.drawWideLine(x0, y0, x1, y1, hour ? 3 : 1, hour ? TFT_WHITE : 0xC618);
+    polarF(i * 6, R - (hour ? 22 : 10), x0, y0);
+    polarF(i * 6, R - 2, x1, y1);
+    if (hour) dialBg.drawWideLine(x0, y0, x1, y1, 2.5f, TFT_WHITE);
+    else      dialBg.drawWideLine(x0, y0, x1, y1, 0.8f, 0xC618);
   }
-
-  canvas.setTextDatum(middle_center);
-  canvas.setTextSize(3);
+  dialBg.loadFont(FONT_NUMERAL);
+  dialBg.setTextDatum(middle_center);
   for (int h = 1; h <= 12; h++) {
-    int x, y;
-    polar(h * 30, R - 48, x, y);
-    outlinedString(String(h), x, y, TFT_WHITE, 1);
+    float x, y;
+    polarF(h * 30, R - 52, x, y);
+    outlinedOn(dialBg, String(h), (int)x, (int)y, TFT_WHITE, 1);
   }
+  dialBg.unloadFont();
+}
 
-  float sec  = t.tm_sec;
+void drawAnalog(const struct tm &t, float fracSec) {
+  dialBg.pushSprite(&canvas, 0, 0);
+  float sec  = t.tm_sec + (sweep ? fracSec : 0);
   float min  = t.tm_min + sec / 60.0f;
   float hour = (t.tm_hour % 12) + min / 60.0f;
 
-  drawHand(hour * 30, 110, 12, 7, TFT_WHITE);
-  drawHand(min * 6,   170, 14, 5, TFT_CYAN);
-  drawHand(sec * 6,   190, 30, 2, TFT_RED);
+  drawHand(hour * 30, 115, 14, 8.0f, 4.0f, TFT_WHITE);
+  drawHand(min * 6,   175, 16, 6.0f, 2.5f, TFT_CYAN);
+  drawHand(sec * 6,   195, 32, 2.5f, 1.2f, TFT_RED);
 
-  canvas.fillCircle(CX, CY, 9, TFT_RED);
-  canvas.fillCircle(CX, CY, 4, TFT_BLACK);
+  canvas.fillSmoothCircle(CX, CY, 9, TFT_RED);
+  canvas.fillSmoothCircle(CX, CY, 4, TFT_BLACK);
 }
 
 void drawDigital(const struct tm &t) {
   char timeStr[16], ampm[4], dateStr[40];
-  strftime(timeStr, sizeof(timeStr), "%I:%M:%S", &t);
+  strftime(timeStr, sizeof(timeStr), use24h ? "%H:%M:%S" : "%I:%M:%S", &t);
   strftime(ampm, sizeof(ampm), "%p", &t);
   strftime(dateStr, sizeof(dateStr), "%A, %B %d, %Y", &t);
-  const char* tstr = timeStr[0] == '0' ? timeStr + 1 : timeStr;
+  const char* tstr = (!use24h && timeStr[0] == '0') ? timeStr + 1 : timeStr;
 
-  canvas.setTextDatum(middle_center);
-  canvas.setTextSize(11);
-  outlinedString(tstr, 400, 175, TFT_CYAN, 3);
-  canvas.setTextSize(5);
-  outlinedString(ampm, 400, 275, TFT_ORANGE);
-  canvas.setTextSize(4);
-  outlinedString(dateStr, 400, 355, TFT_WHITE);
+  canvas.setTextDatum(baseline_center);
+  canvas.loadFont(FONT_TIME);
+  outlinedString(tstr, 400, use24h ? 270 : 250, TFT_CYAN, 3);
+  canvas.loadFont(FONT_MEDIUM);
+  if (!use24h) outlinedString(ampm, 400, 330, TFT_ORANGE);
+  outlinedString(dateStr, 400, 410, TFT_WHITE);
+  canvas.unloadFont();
 }
 
 void drawGear(int cx, int cy, int r, uint16_t color) {
@@ -411,6 +448,8 @@ void loadSettings() {
   startD = prefs.getUChar("stD", 0);
   wifiSsid = prefs.getString("ssid", WIFI_SSID);
   wifiPass = prefs.getString("pass", WIFI_PASS);
+  sweep    = prefs.getBool("sweep", true);
+  use24h   = prefs.getBool("h24", false);
 }
 
 String dateText(int y, int m, int d) {
@@ -423,21 +462,22 @@ String startText() { return dateText(startY, startM, startD); }
 // ---------- settings screen ----------
 // Rows
 const int ROW_X = 60, ROW_W = 680;
-const int BRI_Y = 110, BRI_H = 100;     // brightness row (with slider)
-const int RET_Y = 230, RET_H = 76;      // retirement target date row
-const int WIFI_Y = 326, WIFI_H = 76;    // wi-fi status row
-const int START_Y = 412, START_H = 62;  // date started row
-const int SL_X0 = 100, SL_X1 = 700, SL_Y = BRI_Y + 70;   // slider track
+const int BRI_Y = 92, BRI_H = 90;       // brightness row (with slider)
+const int RET_Y = 190, RET_H = 62;      // retirement target date row
+const int WIFI_Y = 260, WIFI_H = 62;    // wi-fi status row
+const int START_Y = 330, START_H = 62;  // date started row
+const int OPT_Y = 400, OPT_H = 62;      // clock options row
+const int SL_X0 = 100, SL_X1 = 700, SL_Y = BRI_Y + 64;   // slider track
 
 void drawBrightnessRow() {
   tft.fillRoundRect(ROW_X, BRI_Y, ROW_W, BRI_H, 12, 0x2124);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.setTextColor(TFT_WHITE);
   tft.setTextDatum(middle_left);
-  tft.drawString("Brightness", 90, BRI_Y + 28);
+  tft.drawString("Brightness", 90, BRI_Y + 26);
   tft.setTextDatum(middle_right);
   tft.setTextColor(TFT_CYAN);
-  tft.drawString(String(brightnessPct) + "%", 710, BRI_Y + 28);
+  tft.drawString(String(brightnessPct) + "%", 710, BRI_Y + 26);
   int kx = SL_X0 + (brightnessPct - 10) * (SL_X1 - SL_X0) / 90;
   tft.fillRoundRect(SL_X0, SL_Y - 4, SL_X1 - SL_X0, 8, 4, 0x4208);
   tft.fillRoundRect(SL_X0, SL_Y - 4, kx - SL_X0, 8, 4, TFT_CYAN);
@@ -446,7 +486,7 @@ void drawBrightnessRow() {
 
 void drawRow(int y, int h, const char* label, const String& value, bool chevron) {
   tft.fillRoundRect(ROW_X, y, ROW_W, h, 12, 0x2124);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.setTextColor(TFT_WHITE);
   tft.setTextDatum(middle_left);
   tft.drawString(label, 90, y + h / 2);
@@ -464,15 +504,92 @@ void drawSettings() {
   tft.fillRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 12, 0x4208);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.drawString("< Back", BACK_X + BACK_W / 2, BACK_Y + BACK_H / 2);
-  tft.setTextSize(5);
+  useFont(tft, 5);
   tft.drawString("Settings", 400, 50);
 
   drawBrightnessRow();
   drawRow(RET_Y, RET_H, "Target Date:", retirementText(), true);
   drawRow(WIFI_Y, WIFI_H, "Wi-Fi", WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("Not connected"), true);
   drawRow(START_Y, START_H, "Date started:", startText(), true);
+  drawRow(OPT_Y, OPT_H, "Clock options", "", true);
+}
+
+// ---------- clock options screen ----------
+const int O1_Y = 110, O2_Y = 196, O3_Y = 282, O_H = 70, O4_Y = 368, O4_H = 80;
+const char* SYNC_TEXT = nullptr;   // shown while a sync is running
+
+String lastSyncText() {
+  if (!lastSyncT) return WiFi.status() == WL_CONNECTED ? "Waiting for time server" : "Not synced (no Wi-Fi)";
+  struct tm t; time_t v = lastSyncT; localtime_r(&v, &t);
+  char b[40]; strftime(b, sizeof b, "Last synced %b %d, %I:%M %p", &t);
+  return b;
+}
+
+void drawSyncRow(const String& msg, uint16_t color) {
+  tft.fillRoundRect(ROW_X, O4_Y, ROW_W, O4_H, 12, 0x2124);
+  useFont(tft, 3);
+  tft.setTextDatum(middle_left);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString("Sync time now", 90, O4_Y + 26);
+  useFont(tft, 2);
+  tft.setTextColor(color);
+  tft.drawString(msg, 90, O4_Y + 58);
+  useFont(tft, 3);
+  tft.setTextDatum(middle_right);
+  tft.setTextColor(0x8410);
+  tft.drawString(">", 712, O4_Y + O4_H / 2);
+}
+
+void drawOptions() {
+  tft.fillScreen(0x10A2);
+  drawBackButton();
+  tft.setTextDatum(middle_center);
+  tft.setTextColor(TFT_WHITE);
+  useFont(tft, 5);
+  tft.drawString("Clock options", 400, 50);
+  drawRow(O1_Y, O_H, "Second hand", sweep ? "Sweeping" : "Ticking", false);
+  drawRow(O2_Y, O_H, "Time format", use24h ? "24-hour" : "12-hour", false);
+  drawRow(O3_Y, O_H, "Time zone", "Eastern (EST/EDT)", false);
+  drawSyncRow(lastSyncText(), 0x8410);
+}
+
+// Ask the time servers again (reconnecting Wi-Fi if needed) and wait up to 15 s.
+void syncNow() {
+  drawSyncRow("Syncing...", TFT_CYAN);
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.disconnect();
+    delay(200);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    uint32_t s0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - s0 < 10000) delay(200);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("sync now: wifi not connected");
+    drawSyncRow("Wi-Fi not connected. Check Settings > Wi-Fi.", TFT_ORANGE);
+    return;
+  }
+  timeSynced = false;
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov", "time.google.com");   // restarts SNTP
+  uint32_t s0 = millis();
+  while (!timeSynced && millis() - s0 < 15000) delay(100);
+  Serial.printf("sync now: %s\n", timeSynced ? "ok" : "no answer");
+  if (timeSynced) drawSyncRow(lastSyncText(), TFT_GREEN);
+  else            drawSyncRow("Time server did not answer", TFT_ORANGE);
+}
+
+void optionsPress(int x, int y) {
+  if (inBack(x, y)) { screen = SCREEN_SETTINGS; drawSettings(); return; }
+  if (inRect(x, y, ROW_X, O1_Y, ROW_W, O_H)) {
+    sweep = !sweep; prefs.putBool("sweep", sweep);
+    drawRow(O1_Y, O_H, "Second hand", sweep ? "Sweeping" : "Ticking", false);
+  } else if (inRect(x, y, ROW_X, O2_Y, ROW_W, O_H)) {
+    use24h = !use24h; prefs.putBool("h24", use24h);
+    drawRow(O2_Y, O_H, "Time format", use24h ? "24-hour" : "12-hour", false);
+  } else if (inRect(x, y, ROW_X, O4_Y, ROW_W, O4_H)) {
+    syncNow();
+  }
 }
 
 void setBrightnessFromX(int x) {
@@ -497,7 +614,7 @@ void drawPickerValue(int col) {
   tft.fillRect(COL_X[col] - COL_W / 2, VAL_Y - 36, COL_W, 72, TFT_BLACK);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(col == 0 ? 3 : 5);
+  useFont(tft, col == 0 ? 3 : 5);
   String v = col == 0 ? String(MONTHS[pickM - 1]) : col == 1 ? String(pickD) : String(pickY);
   tft.drawString(v, COL_X[col], VAL_Y);
 }
@@ -513,22 +630,22 @@ void drawDatePicker() {
   tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(4);
+  useFont(tft, 4);
   tft.drawString(pickingStart ? "Date Started" : "Retirement Target Date", 400, 40);
   const char* labels[] = {"Month", "Day", "Year"};
-  tft.setTextSize(2);
+  useFont(tft, 2);
   tft.setTextColor(0x8410);
   for (int c = 0; c < 3; c++) {
     tft.drawString(labels[c], COL_X[c], 96);
     drawArrow(COL_X[c], UP_Y, true);
     drawArrow(COL_X[c], DOWN_Y, false);
     drawPickerValue(c);
-    tft.setTextSize(2);
+    useFont(tft, 2);
     tft.setTextColor(0x8410);
   }
   tft.fillRoundRect(CANCEL_X, BTN_Y, BTN_W, BTN_H, 12, 0x4208);
   tft.fillRoundRect(SAVE_X, BTN_Y, BTN_W, BTN_H, 12, 0x03E0);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.setTextColor(TFT_WHITE);
   tft.drawString("Cancel", CANCEL_X + BTN_W / 2, BTN_Y + BTN_H / 2);
   tft.drawString("Save", SAVE_X + BTN_W / 2, BTN_Y + BTN_H / 2);
@@ -576,10 +693,9 @@ time_t dateAt(int y, int m, int d) {
 
 void drawNotSet(const char* msg = nullptr) {
   canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSans18pt7b);
-  canvas.setTextSize(1);
+  canvas.loadFont(FONT_MEDIUM);
   outlinedString(msg ? msg : "Set your Target Date in Settings", 400, 220, 0xC618);
-  canvas.setFont(&fonts::Font0);
+  canvas.unloadFont();
 }
 
 void drawCountdown(const struct tm &t) {
@@ -590,18 +706,14 @@ void drawCountdown(const struct tm &t) {
   Serial.printf("countdown: %ld days\n", days);
 
   canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSans18pt7b);
-  canvas.setTextSize(1);
+  canvas.loadFont(FONT_MEDIUM);
   outlinedString(days == 0 ? "Retirement day!" : "Days until retirement", 400, 70, TFT_WHITE);
+  outlinedString(retirementText(), 400, 385, 0xC618);
 
-  canvas.setFont(&fonts::Font8);               // large numeric font
-  canvas.setTextSize(2);
-  outlinedString(String(days), 400, 225, TFT_CYAN, 3);
-
-  canvas.setFont(&fonts::FreeSans12pt7b);
-  canvas.setTextSize(1);
-  outlinedString(retirementText(), 400, 375, 0xC618);
-  canvas.setFont(&fonts::Font0);
+  canvas.setTextDatum(baseline_center);
+  canvas.loadFont(FONT_TIME);                  // large smooth digits
+  outlinedString(String(days), 400, 300, TFT_CYAN, 3);
+  canvas.unloadFont();
 }
 
 void drawPercent(const struct tm &t) {
@@ -617,27 +729,31 @@ void drawPercent(const struct tm &t) {
   Serial.printf("progress: %.2f%%, %.2f of %.2f years\n", frac * 100, yearsDone, totalYears);
 
   canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSans18pt7b);
-  canvas.setTextSize(1);
+  canvas.loadFont(FONT_MEDIUM);
   outlinedString("Career complete", 400, 60, TFT_WHITE);
 
-  // big number + a separate "%" (the numeric font has no % sign)
-  char num[12];
-  snprintf(num, sizeof num, "%.1f", frac * 100.0);
-  canvas.setFont(&fonts::Font8);
-  canvas.setTextSize(2);
-  int w = canvas.textWidth(num);
-  canvas.setFont(&fonts::FreeSansBold24pt7b);
-  canvas.setTextSize(2);
+  // big number: whole part and tenths in the large digit font, a drawn decimal
+  // point, and "%" from the medium font (the large font has digits only)
+  char whole[8], tenth[4];
+  int tenths = (int)lround(frac * 1000.0);
+  snprintf(whole, sizeof whole, "%d", tenths / 10);
+  snprintf(tenth, sizeof tenth, "%d", tenths % 10);
+  const int BASE = 262, DOT_W = 44;
+  canvas.loadFont(FONT_TIME);
+  int w1 = canvas.textWidth(whole), w2 = canvas.textWidth(tenth);
+  canvas.loadFont(FONT_MEDIUM);
+  canvas.setTextSize(1.6f);
   int pw = canvas.textWidth("%");
-  int x0 = 400 - (w + 10 + pw) / 2;
-  canvas.setTextDatum(middle_left);
-  canvas.setFont(&fonts::Font8);
-  canvas.setTextSize(2);
-  outlinedString(num, x0, 195, TFT_GREEN, 3);
-  canvas.setFont(&fonts::FreeSansBold24pt7b);
-  canvas.setTextSize(2);
-  outlinedString("%", x0 + w + 10, 210, TFT_GREEN, 3);
+  int x0 = 400 - (w1 + DOT_W + w2 + 8 + pw) / 2;
+  canvas.setTextDatum(baseline_left);
+  outlinedString("%", x0 + w1 + DOT_W + w2 + 8, BASE, TFT_GREEN, 3);
+  canvas.setTextSize(1);
+  canvas.loadFont(FONT_TIME);
+  outlinedString(whole, x0, BASE, TFT_GREEN, 3);
+  outlinedString(tenth, x0 + w1 + DOT_W, BASE, TFT_GREEN, 3);
+  canvas.fillSmoothCircle(x0 + w1 + DOT_W / 2, BASE - 12, 15, TFT_BLACK);
+  canvas.fillSmoothCircle(x0 + w1 + DOT_W / 2, BASE - 12, 12, TFT_GREEN);
+  canvas.unloadFont();
 
   // progress bar
   const int BX = 100, BY = 300, BW = 600, BH = 34;
@@ -649,10 +765,9 @@ void drawPercent(const struct tm &t) {
   char yrs[40];
   snprintf(yrs, sizeof yrs, "%.1f of %.1f years", yearsDone, totalYears);
   canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSans18pt7b);
-  canvas.setTextSize(1);
-  outlinedString(yrs, 400, 375, 0xC618);
-  canvas.setFont(&fonts::Font0);
+  canvas.loadFont(FONT_MEDIUM);
+  outlinedString(yrs, 400, 385, 0xC618);
+  canvas.unloadFont();
 }
 
 // ---------- Wi-Fi screen ----------
@@ -675,25 +790,25 @@ void drawBackButton() {
   tft.fillRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 12, 0x4208);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.drawString("< Back", BACK_X + BACK_W / 2, BACK_Y + BACK_H / 2);
 }
 
 void drawWifiStatus() {
   tft.fillRoundRect(60, 96, 680, 72, 12, 0x2124);
   tft.setTextDatum(middle_left);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   if (WiFi.status() == WL_CONNECTED) {
     tft.setTextColor(TFT_WHITE);
     tft.drawString("Connected: " + WiFi.SSID(), 84, 118);
-    tft.setTextSize(2);
+    useFont(tft, 2);
     tft.setTextColor(0x8410);
     tft.drawString("IP " + WiFi.localIP().toString() + "   signal " + String(WiFi.RSSI()) + " dBm", 84, 150);
     drawSignal(684, 142, WiFi.RSSI(), TFT_CYAN, 0x4208);
   } else {
     tft.setTextColor(TFT_ORANGE);
     tft.drawString("Not connected", 84, 118);
-    tft.setTextSize(2);
+    useFont(tft, 2);
     tft.setTextColor(0x8410);
     tft.drawString("Saved network: " + wifiSsid, 84, 150);
   }
@@ -701,7 +816,7 @@ void drawWifiStatus() {
 
 void drawNetList(const char* msg = nullptr) {
   tft.fillRect(0, NET_Y, 800, 480 - NET_Y, 0x10A2);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   if (msg) {
     tft.setTextDatum(middle_center);
     tft.setTextColor(0x8410);
@@ -716,10 +831,10 @@ void drawNetList(const char* msg = nullptr) {
     tft.setTextColor(TFT_WHITE);
     tft.drawString(netSsid[i], 84, y + NET_H / 2);
     tft.setTextDatum(middle_right);
-    tft.setTextSize(2);
+    useFont(tft, 2);
     tft.setTextColor(0x8410);
     tft.drawString(netOpen[i] ? "open" : "locked", 660, y + NET_H / 2);
-    tft.setTextSize(3);
+    useFont(tft, 3);
     drawSignal(674, y + NET_H - 8, netRssi[i], TFT_CYAN, 0x4208);
   }
 }
@@ -749,12 +864,12 @@ void drawWifiScreen() {
   drawBackButton();
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(5);
+  useFont(tft, 5);
   tft.drawString("Wi-Fi", 400, 50);
   drawWifiStatus();
   tft.fillRoundRect(SCAN_X, SCAN_Y, SCAN_W, SCAN_H, 12, 0x4208);
   tft.setTextDatum(middle_center);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.setTextColor(TFT_CYAN);
   tft.drawString("Scan for networks", 400, SCAN_Y + SCAN_H / 2);
   drawNetList(netCount ? nullptr : " ");
@@ -771,7 +886,7 @@ void connectTo(const String& ssid, const String& pass) {
   tft.fillScreen(0x10A2);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.drawString("Connecting to " + ssid + " ...", 400, 220);
 
   WiFi.disconnect();
@@ -818,7 +933,7 @@ int kbRowX0(int r) { return (800 - (int)strlen(kbRow(r)) * KB_STEP + KB_GAP) / 2
 void drawKbField() {
   tft.fillRoundRect(40, KB_FIELD_Y, 720, KB_FIELD_H, 10, TFT_WHITE);
   tft.setTextDatum(middle_left);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.setTextColor(TFT_BLACK);
   String shown = kbText;
   while (shown.length() > 36) shown.remove(0, 1);   // keep the end visible
@@ -834,7 +949,7 @@ void drawKey(int x, int y, int w, const String& label, uint16_t bg) {
 
 void drawKeys() {
   tft.fillRect(0, KB_Y0 - 4, 800, 480 - KB_Y0 + 4, 0x10A2);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   for (int r = 0; r < 3; r++) {
     const char* row = kbRow(r);
     int x0 = kbRowX0(r), y = KB_Y0 + r * (KB_KH + KB_GAP);
@@ -862,7 +977,7 @@ void openKeyboard(const String& ssid) {
   tft.fillRoundRect(20, 12, 130, 56, 12, 0x4208);
   tft.setTextDatum(middle_center);
   tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(3);
+  useFont(tft, 3);
   tft.drawString("Cancel", 85, 40);
   tft.setTextDatum(middle_left);
   tft.drawString("Password for " + ssid, 170, 40);
@@ -937,6 +1052,9 @@ void handlePress(int x, int y) {
     else if (inRect(x, y, ROW_X, RET_Y, ROW_W, RET_H)) openDatePicker(false);
     else if (inRect(x, y, ROW_X, WIFI_Y, ROW_W, WIFI_H)) openWifiScreen();
     else if (inRect(x, y, ROW_X, START_Y, ROW_W, START_H)) openDatePicker(true);
+    else if (inRect(x, y, ROW_X, OPT_Y, ROW_W, OPT_H)) { screen = SCREEN_OPTIONS; drawOptions(); }
+  } else if (screen == SCREEN_OPTIONS) {
+    optionsPress(x, y);
   } else if (screen == SCREEN_WIFI) {
     wifiScreenPress(x, y);
   } else if (screen == SCREEN_KEYBOARD) {
@@ -1011,7 +1129,7 @@ void setup() {
   applyBrightness();
   tft.fillScreen(TFT_BLACK);
 
-  for (LGFX_Sprite* sp : {&canvas, &bg}) {      // two full screens in PSRAM
+  for (LGFX_Sprite* sp : {&canvas, &bg, &dialBg}) {   // three full screens in PSRAM
     sp->setPsram(true);
     sp->setColorDepth(16);
     if (!sp->createSprite(800, 480)) Serial.println("sprite: out of memory");
@@ -1051,11 +1169,13 @@ void loop() {
     Serial.printf("status: sd %s, %d photos, showing %s\n", sdOk ? "ok" : "missing", (int)photos.size(), photoName.length() ? photoName.c_str() : "none");
   }
 
-  time_t nowT = time(nullptr);
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
   struct tm t;
-  localtime_r(&nowT, &t);
+  localtime_r(&tv.tv_sec, &t);
   bool slowView = view == VIEW_COUNTDOWN || view == VIEW_PERCENT;   // only change slowly
   bool due = slowView ? t.tm_min != lastMin : t.tm_sec != lastSec;
+  if (view == VIEW_ANALOG && sweep && millis() - lastFrameMs >= 50) due = true;   // ~20 fps sweep
   if (screen == SCREEN_CLOCK && t.tm_yday != photoDay) {    // midnight: new photo
     loadRandomPhoto();
     needRedraw = true;
@@ -1064,14 +1184,15 @@ void loop() {
     lastSec = t.tm_sec;
     lastMin = t.tm_min;
     needRedraw = false;
-    bg.pushSprite(&canvas, 0, 0);              // start from the photo
+    lastFrameMs = millis();
+    if (view != VIEW_ANALOG) bg.pushSprite(&canvas, 0, 0);   // start from the photo
     if (view == VIEW_COUNTDOWN) drawCountdown(t);
     else if (view == VIEW_PERCENT) drawPercent(t);
     else if (view == VIEW_DIGITAL) drawDigital(t);
-    else drawAnalog(t);
+    else drawAnalog(t, tv.tv_usec / 1000000.0f);
     drawGear(GEAR_X, GEAR_Y, GEAR_R, 0xC618);
     drawRefresh(canvas, REFRESH_X, REFRESH_Y, REFRESH_R, 0xC618);
     canvas.pushSprite(&tft, 0, 0);
   }
-  delay(20);
+  delay(view == VIEW_ANALOG && sweep && screen == SCREEN_CLOCK ? 2 : 20);
 }
