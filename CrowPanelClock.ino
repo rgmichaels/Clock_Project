@@ -19,6 +19,7 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include <esp_sntp.h>
+#include <NimBLEDevice.h>     // Library Manager: "NimBLE-Arduino" by h2zero (2.x)
 #include "secrets.h"
 #include "clock_fonts.h"   // smooth fonts
 
@@ -91,7 +92,7 @@ bool wasTouched = false;
 int lastSec = -1;
 bool needRedraw = true;
 
-enum Screen { SCREEN_CLOCK, SCREEN_SETTINGS, SCREEN_DATE, SCREEN_WIFI, SCREEN_KEYBOARD, SCREEN_OPTIONS };
+enum Screen { SCREEN_CLOCK, SCREEN_SETTINGS, SCREEN_DATE, SCREEN_WIFI, SCREEN_KEYBOARD, SCREEN_OPTIONS, SCREEN_TIME };
 Screen screen = SCREEN_CLOCK;
 
 // Gear button, bottom right
@@ -110,6 +111,8 @@ int pickY, pickM, pickD;              // date being edited in the picker
 String wifiSsid, wifiPass;            // saved network (defaults from secrets.h)
 volatile bool timeSynced = false;
 volatile time_t lastSyncT = 0;        // when the internet time last arrived
+bool manualTime = false;              // clock was set by hand; internet sync is stopped
+int tpH = 0, tpM = 0;                 // time being edited in the Set time picker (hour 0-23)
 bool sweep = true;                    // smooth sweeping second hand, or ticking
 bool use24h = false;                  // 24-hour digital clock
 uint32_t lastFrameMs = 0;
@@ -516,11 +519,124 @@ void drawSettings() {
   drawRow(OPT_Y, OPT_H, "Clock options", "", true);
 }
 
+// ---------- Bluetooth: take the time from a paired iPhone ----------
+// The clock advertises for 2 minutes after "Phone time" is tapped. When the iPhone connects
+// (nRF Connect / LightBlue, or Settings > Bluetooth) the clock asks it to pair; once the link
+// is encrypted it reads the iPhone's Current Time Service (0x1805 / 0x2A2B) and sets the clock.
+// Only the time is read. Pairing needs a tap on the phone, so nothing happens without its owner.
+const uint32_t BLE_WINDOW_MS = 120000;
+bool bleStarted = false, bleAdvertising = false;
+uint32_t bleUntil = 0;
+String bleStatus = "";
+volatile bool bleGotTime = false;
+volatile bool bleFailed = false;
+volatile uint8_t bleCts[10];
+volatile bool bleNeedRedraw = false;
+uint16_t bleSvcStart = 0, bleSvcEnd = 0;
+
+static const ble_uuid16_t CTS_SVC = BLE_UUID16_INIT(0x1805);
+static const ble_uuid16_t CTS_CUR = BLE_UUID16_INIT(0x2A2B);
+
+static int bleOnRead(uint16_t conn, const struct ble_gatt_error *err, struct ble_gatt_attr *attr, void *) {
+  if (err->status == 0 && attr && OS_MBUF_PKTLEN(attr->om) >= 7) {
+    uint8_t b[10] = {0};
+    os_mbuf_copydata(attr->om, 0, min<int>(OS_MBUF_PKTLEN(attr->om), 10), b);
+    for (int i = 0; i < 10; i++) bleCts[i] = b[i];
+    bleGotTime = true;
+  } else if (err->status != BLE_HS_EDONE) {
+    bleFailed = true;
+  }
+  return 0;
+}
+
+static int bleOnChr(uint16_t conn, const struct ble_gatt_error *err, const struct ble_gatt_chr *chr, void *) {
+  if (err->status == 0 && chr) { ble_gattc_read(conn, chr->val_handle, bleOnRead, nullptr); return BLE_HS_EDONE; }
+  if (err->status != BLE_HS_EDONE) bleFailed = true;
+  return 0;
+}
+
+static int bleOnSvc(uint16_t conn, const struct ble_gatt_error *err, const struct ble_gatt_svc *svc, void *) {
+  if (err->status == 0 && svc) { bleSvcStart = svc->start_handle; bleSvcEnd = svc->end_handle; }
+  else if (err->status == BLE_HS_EDONE) {
+    if (bleSvcEnd) ble_gattc_disc_chrs_by_uuid(conn, bleSvcStart, bleSvcEnd, &CTS_CUR.u, bleOnChr, nullptr);
+    else bleFailed = true;                       // phone does not offer the time service
+  } else bleFailed = true;
+  return 0;
+}
+
+class BleCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, NimBLEConnInfo& ci) override {
+    bleStatus = "Phone connected, pairing...";
+    bleNeedRedraw = true;
+    NimBLEDevice::startSecurity(ci.getConnHandle());     // makes the iPhone show its pairing prompt
+  }
+  void onAuthenticationComplete(NimBLEConnInfo& ci) override {
+    if (!ci.isEncrypted()) { bleStatus = "Pairing failed"; bleNeedRedraw = true; return; }
+    bleStatus = "Paired, reading time...";
+    bleNeedRedraw = true;
+    bleSvcStart = bleSvcEnd = 0;
+    if (ble_gattc_disc_svc_by_uuid(ci.getConnHandle(), &CTS_SVC.u, bleOnSvc, nullptr) != 0) bleFailed = true;
+  }
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+    if (bleAdvertising && millis() < bleUntil) NimBLEDevice::getAdvertising()->start();
+  }
+} bleCallbacks;
+
+void startBlePairing() {
+  if (!bleStarted) {
+    NimBLEDevice::init("CrowPanel Clock");
+    NimBLEDevice::setSecurityAuth(true, false, true);          // bond, no passkey, secure connections
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+    NimBLEServer* srv = NimBLEDevice::createServer();
+    srv->setCallbacks(&bleCallbacks);
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->setName("CrowPanel Clock");
+    bleStarted = true;
+  }
+  NimBLEDevice::getAdvertising()->start();
+  bleAdvertising = true;
+  bleUntil = millis() + BLE_WINDOW_MS;
+  bleStatus = "Waiting for phone (2 min)";
+  Serial.println("ble: advertising as CrowPanel Clock");
+}
+
+void stopBle() {
+  if (bleAdvertising) NimBLEDevice::getAdvertising()->stop();
+  bleAdvertising = false;
+}
+
+// Runs from loop(): apply a time the phone gave us, and close the pairing window.
+void bleLoop() {
+  if (bleGotTime) {
+    bleGotTime = false;
+    uint8_t b[10]; for (int i = 0; i < 10; i++) b[i] = bleCts[i];
+    struct tm t = {};
+    t.tm_year = (b[0] | (b[1] << 8)) - 1900; t.tm_mon = b[2] - 1; t.tm_mday = b[3];
+    t.tm_hour = b[4]; t.tm_min = b[5]; t.tm_sec = b[6]; t.tm_isdst = -1;
+    struct timeval tv = { mktime(&t), 0 };                // phone sends its local time
+    settimeofday(&tv, NULL);
+    char s[40]; strftime(s, sizeof s, "Phone time %b %d, %I:%M %p", &t);
+    bleStatus = s;
+    Serial.printf("ble: %s\n", s);
+    bleNeedRedraw = true;
+    stopBle();
+  } else if (bleFailed) {
+    bleFailed = false;
+    bleStatus = "Phone has no time service";
+    bleNeedRedraw = true;
+  } else if (bleAdvertising && (int32_t)(millis() - bleUntil) >= 0) {
+    stopBle();
+    bleStatus = "Timed out";
+    bleNeedRedraw = true;
+  }
+}
+
 // ---------- clock options screen ----------
-const int O1_Y = 110, O2_Y = 196, O3_Y = 282, O_H = 70, O4_Y = 368, O4_H = 80;
+const int O1_Y = 92, O2_Y = 150, O3_Y = 208, O5_Y = 266, O6_Y = 324, O_H = 52, O4_Y = 382, O4_H = 80;
 const char* SYNC_TEXT = nullptr;   // shown while a sync is running
 
 String lastSyncText() {
+  if (manualTime) return "Set by hand. Tap to return to internet time";
   if (!lastSyncT) return WiFi.status() == WL_CONNECTED ? "Waiting for time server" : "Not synced (no Wi-Fi)";
   struct tm t; time_t v = lastSyncT; localtime_r(&v, &t);
   char b[40]; strftime(b, sizeof b, "Last synced %b %d, %I:%M %p", &t);
@@ -552,6 +668,8 @@ void drawOptions() {
   drawRow(O1_Y, O_H, "Second hand", sweep ? "Sweeping" : "Ticking", false);
   drawRow(O2_Y, O_H, "Time format", use24h ? "24-hour" : "12-hour", false);
   drawRow(O3_Y, O_H, "Time zone", "Eastern (EST/EDT)", false);
+  drawRow(O5_Y, O_H, "Set time", manualTime ? "Manual" : "", true);
+  drawRow(O6_Y, O_H, "Phone time", bleStatus.length() ? bleStatus : String("Bluetooth"), true);
   drawSyncRow(lastSyncText(), 0x8410);
 }
 
@@ -571,6 +689,7 @@ void syncNow() {
     return;
   }
   timeSynced = false;
+  manualTime = false;
   configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov", "time.google.com");   // restarts SNTP
   uint32_t s0 = millis();
   while (!timeSynced && millis() - s0 < 15000) delay(100);
@@ -587,6 +706,11 @@ void optionsPress(int x, int y) {
   } else if (inRect(x, y, ROW_X, O2_Y, ROW_W, O_H)) {
     use24h = !use24h; prefs.putBool("h24", use24h);
     drawRow(O2_Y, O_H, "Time format", use24h ? "24-hour" : "12-hour", false);
+  } else if (inRect(x, y, ROW_X, O5_Y, ROW_W, O_H)) {
+    openTimePicker();
+  } else if (inRect(x, y, ROW_X, O6_Y, ROW_W, O_H)) {
+    startBlePairing();
+    drawOptions();
   } else if (inRect(x, y, ROW_X, O4_Y, ROW_W, O4_H)) {
     syncNow();
   }
@@ -681,6 +805,88 @@ void pickerStep(int btn) {
   drawPickerValue(col);
   int dm = daysIn(pickM, pickY);             // keep the day valid (e.g. Feb 30 -> Feb 28)
   if (pickD > dm) { pickD = dm; drawPickerValue(1); }
+}
+
+// ---------- set time picker screen ----------
+// Hour / Minute (/ AM-PM in 12-hour mode). Seconds restart at 0 on Save; the date is kept.
+int timeCols() { return use24h ? 2 : 3; }
+int timeColX(int c) { return timeCols() == 2 ? (c == 0 ? 280 : 520) : COL_X[c]; }
+
+String timeColText(int col) {
+  if (col == 0) return String(use24h ? tpH : (tpH % 12 == 0 ? 12 : tpH % 12));
+  if (col == 1) { char b[4]; snprintf(b, sizeof b, "%02d", tpM); return b; }
+  return tpH < 12 ? "AM" : "PM";
+}
+
+void drawTimeValue(int col) {
+  int cx = timeColX(col);
+  tft.fillRect(cx - COL_W / 2, VAL_Y - 36, COL_W, 72, TFT_BLACK);
+  tft.setTextDatum(middle_center);
+  tft.setTextColor(TFT_WHITE);
+  useFont(tft, 5);
+  tft.drawString(timeColText(col), cx, VAL_Y);
+}
+
+void drawTimePicker() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextDatum(middle_center);
+  tft.setTextColor(TFT_WHITE);
+  useFont(tft, 4);
+  tft.drawString("Set Time", 400, 40);
+  const char* labels[] = {"Hour", "Minute", "AM / PM"};
+  for (int c = 0; c < timeCols(); c++) {
+    useFont(tft, 2);
+    tft.setTextColor(0x8410);
+    tft.setTextDatum(middle_center);
+    tft.drawString(labels[c], timeColX(c), 96);
+    drawArrow(timeColX(c), UP_Y, true);
+    drawArrow(timeColX(c), DOWN_Y, false);
+    drawTimeValue(c);
+  }
+  tft.fillRoundRect(CANCEL_X, BTN_Y, BTN_W, BTN_H, 12, 0x4208);
+  tft.fillRoundRect(SAVE_X, BTN_Y, BTN_W, BTN_H, 12, 0x03E0);
+  useFont(tft, 3);
+  tft.setTextColor(TFT_WHITE);
+  tft.setTextDatum(middle_center);
+  tft.drawString("Cancel", CANCEL_X + BTN_W / 2, BTN_Y + BTN_H / 2);
+  tft.drawString("Save", SAVE_X + BTN_W / 2, BTN_Y + BTN_H / 2);
+}
+
+void openTimePicker() {
+  time_t n = time(nullptr); struct tm t; localtime_r(&n, &t);   // start from the current time
+  tpH = t.tm_hour; tpM = t.tm_min;
+  screen = SCREEN_TIME;
+  drawTimePicker();
+}
+
+// btn: 0-2 = up for column 0-2, 3-5 = down. Returns -1 if none.
+int timeArrowAt(int x, int y) {
+  for (int c = 0; c < timeCols(); c++) {
+    int bx = timeColX(c) - COL_W / 2;
+    if (inRect(x, y, bx, UP_Y, COL_W, ARROW_H, 8)) return c;
+    if (inRect(x, y, bx, DOWN_Y, COL_W, ARROW_H, 8)) return c + 3;
+  }
+  return -1;
+}
+
+void timeStep(int btn) {
+  int col = btn % 3, dir = btn < 3 ? 1 : -1;
+  if (col == 0) {
+    if (use24h) tpH = (tpH + dir + 24) % 24;
+    else tpH = (tpH / 12) * 12 + ((tpH % 12) + dir + 12) % 12;   // stay in AM or PM
+  } else if (col == 1) tpM = (tpM + dir + 60) % 60;
+  else tpH = (tpH + 12) % 24;                                      // AM <-> PM
+  drawTimeValue(col);
+}
+
+void saveManualTime() {
+  time_t n = time(nullptr); struct tm t; localtime_r(&n, &t);
+  t.tm_hour = tpH; t.tm_min = tpM; t.tm_sec = 0; t.tm_isdst = -1;
+  struct timeval tv = { mktime(&t), 0 };
+  settimeofday(&tv, NULL);
+  esp_sntp_stop();            // otherwise the next internet sync would undo it
+  manualTime = true;
+  Serial.printf("time set by hand: %02d:%02d\n", tpH, tpM);
 }
 
 // ---------- retirement screens ----------
@@ -1072,6 +1278,14 @@ void handlePress(int x, int y) {
     else if (inRect(x, y, ROW_X, OPT_Y, ROW_W, OPT_H)) { screen = SCREEN_OPTIONS; drawOptions(); }
   } else if (screen == SCREEN_OPTIONS) {
     optionsPress(x, y);
+  } else if (screen == SCREEN_TIME) {
+    int b = timeArrowAt(x, y);
+    if (b >= 0) { timeStep(b); holdBtn = b; nextRepeat = millis() + 450; }
+    else if (inRect(x, y, CANCEL_X, BTN_Y, BTN_W, BTN_H, 8)) { screen = SCREEN_OPTIONS; drawOptions(); }
+    else if (inRect(x, y, SAVE_X, BTN_Y, BTN_W, BTN_H, 8)) {
+      saveManualTime();
+      screen = SCREEN_OPTIONS; drawOptions();
+    }
   } else if (screen == SCREEN_WIFI) {
     wifiScreenPress(x, y);
   } else if (screen == SCREEN_KEYBOARD) {
@@ -1098,7 +1312,8 @@ void handlePress(int x, int y) {
 void handleHold(int x, int y) {
   if (draggingSlider) setBrightnessFromX(x);
   if (holdBtn >= 0 && (int32_t)(millis() - nextRepeat) >= 0) {   // hold an arrow to scroll
-    pickerStep(holdBtn);
+    if (screen == SCREEN_TIME) { if (holdBtn % 3 != 2) timeStep(holdBtn); }   // AM/PM doesn't repeat
+    else pickerStep(holdBtn);
     nextRepeat = millis() + 110;
   }
 }
@@ -1172,6 +1387,11 @@ void loop() {
     handleHold(tx, ty);
   }
   if (released) handleRelease();
+  bleLoop();
+  if (bleNeedRedraw) {
+    bleNeedRedraw = false;
+    if (screen == SCREEN_OPTIONS) drawOptions();
+  }
 
   static uint32_t lastStatus = 0;
   if (millis() - lastStatus > 10000) {
