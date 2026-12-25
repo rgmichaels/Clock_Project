@@ -566,18 +566,21 @@ static int bleOnSvc(uint16_t conn, const struct ble_gatt_error *err, const struc
 
 class BleCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer*, NimBLEConnInfo& ci) override {
+    Serial.println("ble: phone connected");
     bleStatus = "Phone connected, pairing...";
     bleNeedRedraw = true;
     NimBLEDevice::startSecurity(ci.getConnHandle());     // makes the iPhone show its pairing prompt
   }
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
+    Serial.printf("ble: pairing done, encrypted=%d\n", ci.isEncrypted());
     if (!ci.isEncrypted()) { bleStatus = "Pairing failed"; bleNeedRedraw = true; return; }
     bleStatus = "Paired, reading time...";
     bleNeedRedraw = true;
     bleSvcStart = bleSvcEnd = 0;
     if (ble_gattc_disc_svc_by_uuid(ci.getConnHandle(), &CTS_SVC.u, bleOnSvc, nullptr) != 0) bleFailed = true;
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    Serial.printf("ble: disconnected, reason %d\n", reason);
     if (bleAdvertising && millis() < bleUntil) NimBLEDevice::getAdvertising()->start();
   }
 } bleCallbacks;
@@ -590,10 +593,25 @@ void startBlePairing() {
     NimBLEServer* srv = NimBLEDevice::createServer();
     srv->setCallbacks(&bleCallbacks);
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    adv->setName("CrowPanel Clock");
+    // iPhone Settings > Bluetooth hides most BLE gadgets, but lists ones that ask for its
+    // notification service (ANCS 7905F431-...). We only use that as a "show me" signal; the
+    // clock never reads notifications. It fills most of the packet, so the name goes in the
+    // scan response.
+    static const uint8_t ANCS_SOLICIT[18] = { 17, 0x15,
+      0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79 };
+    NimBLEAdvertisementData ad, scan;
+    bool ok = ad.setFlags(BLE_HS_ADV_F_DISC_GEN) && ad.addData(ANCS_SOLICIT, sizeof ANCS_SOLICIT);
+    ok = scan.setName("CrowPanel Clock") && ok;
+    ok = adv->setAdvertisementData(ad) && ok;
+    ok = adv->setScanResponseData(scan) && ok;
+    Serial.printf("ble: advert data %s\n", ok ? "ok" : "FAILED");
     bleStarted = true;
   }
-  NimBLEDevice::getAdvertising()->start();
+  if (!NimBLEDevice::getAdvertising()->start()) {
+    bleStatus = "Bluetooth did not start";
+    Serial.println("ble: advertising FAILED to start");
+    return;
+  }
   bleAdvertising = true;
   bleUntil = millis() + BLE_WINDOW_MS;
   bleStatus = "Waiting for phone (2 min)";
