@@ -342,7 +342,32 @@ void outlinedString(const String& s, int x, int y, uint16_t color, int d = 2) {
   outlinedOn(canvas, s, x, y, color, d);
 }
 
-// The parts of the analog face that only change with the photo: drawn once into dialBg.
+// Days left until the retirement target date (0 once it has passed), or -1 if no date is set.
+long daysToRetirement() {
+  if (!retY) return -1;
+  time_t now = time(nullptr);
+  struct tm t;
+  localtime_r(&now, &t);
+  time_t today = dateAt(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  long days = lround(difftime(dateAt(retY, retM, retD), today) / 86400.0);
+  return days < 0 ? 0 : days;
+}
+
+// Days until retirement, upper left corner of the analog and digital clocks.
+void drawDaysCorner(LGFX_Sprite& sp, long days) {
+  if (days < 0) return;                        // no target date set
+  sp.setTextDatum(top_left);
+  sp.loadFont(FONT_MEDIUM);
+  outlinedOn(sp, String(days), 18, 12, TFT_CYAN);
+  sp.loadFont(FONT_SMALL);
+  outlinedOn(sp, days == 1 ? "day until" : "days until", 18, 62, TFT_WHITE);
+  outlinedOn(sp, "retirement", 18, 90, TFT_WHITE);
+  sp.unloadFont();
+}
+
+// The parts of the analog face that rarely change (dial, days until retirement): drawn
+// into dialBg when the photo or the day count changes, so the sweep stays smooth.
+long dialDays = -1;       // day count currently drawn in dialBg
 void buildDialBg() {
   bg.pushSprite(&dialBg, 0, 0);
   dimCircle(dialBg, CX, CY, R, 45);            // darker dial on top of the photo
@@ -364,9 +389,12 @@ void buildDialBg() {
     outlinedOn(dialBg, String(h), (int)x, (int)y, TFT_WHITE, 1);
   }
   dialBg.unloadFont();
+  dialDays = daysToRetirement();
+  drawDaysCorner(dialBg, dialDays);
 }
 
 void drawAnalog(const struct tm &t, float fracSec) {
+  if (daysToRetirement() != dialDays) buildDialBg();   // new day, or target date changed
   dialBg.pushSprite(&canvas, 0, 0);
   float sec  = t.tm_sec + (sweep ? fracSec : 0);
   float min  = t.tm_min + sec / 60.0f;
@@ -389,11 +417,12 @@ void drawDigital(const struct tm &t) {
 
   canvas.setTextDatum(baseline_center);
   canvas.loadFont(FONT_TIME);
-  outlinedString(tstr, 400, use24h ? 270 : 250, TFT_CYAN, 3);
+  outlinedString(tstr, 400, use24h ? 270 : 264, TFT_CYAN, 3);   // clear of the days corner
   canvas.loadFont(FONT_MEDIUM);
   if (!use24h) outlinedString(ampm, 400, 330, TFT_ORANGE);
   outlinedString(dateStr, 400, 410, TFT_WHITE);
   canvas.unloadFont();
+  drawDaysCorner(canvas, daysToRetirement());
 }
 
 void drawGear(int cx, int cy, int r, uint16_t color) {
@@ -544,6 +573,7 @@ static int bleOnRead(uint16_t conn, const struct ble_gatt_error *err, struct ble
     for (int i = 0; i < 10; i++) bleCts[i] = b[i];
     bleGotTime = true;
   } else if (err->status != BLE_HS_EDONE) {
+    Serial.printf("ble: time read failed, status %d\n", err->status);
     bleFailed = true;
   }
   return 0;
@@ -551,17 +581,33 @@ static int bleOnRead(uint16_t conn, const struct ble_gatt_error *err, struct ble
 
 static int bleOnChr(uint16_t conn, const struct ble_gatt_error *err, const struct ble_gatt_chr *chr, void *) {
   if (err->status == 0 && chr) { ble_gattc_read(conn, chr->val_handle, bleOnRead, nullptr); return BLE_HS_EDONE; }
-  if (err->status != BLE_HS_EDONE) bleFailed = true;
+  // A match ends the search above, so getting here means it was not found or the search failed.
+  Serial.printf("ble: no time characteristic, status %d\n", err->status);
+  bleFailed = true;
   return 0;
 }
 
 static int bleOnSvc(uint16_t conn, const struct ble_gatt_error *err, const struct ble_gatt_svc *svc, void *) {
   if (err->status == 0 && svc) { bleSvcStart = svc->start_handle; bleSvcEnd = svc->end_handle; }
   else if (err->status == BLE_HS_EDONE) {
+    Serial.printf("ble: time service %s\n", bleSvcEnd ? "found" : "NOT found");
     if (bleSvcEnd) ble_gattc_disc_chrs_by_uuid(conn, bleSvcStart, bleSvcEnd, &CTS_CUR.u, bleOnChr, nullptr);
     else bleFailed = true;                       // phone does not offer the time service
-  } else bleFailed = true;
+  } else {
+    Serial.printf("ble: service search failed, status %d\n", err->status);
+    bleFailed = true;
+  }
   return 0;
+}
+
+// Ask the phone for its time over an encrypted connection.
+static void bleReadTime(uint16_t conn) {
+  bleStatus = "Paired, reading time...";
+  bleNeedRedraw = true;
+  bleSvcStart = bleSvcEnd = 0;
+  int rc = ble_gattc_disc_svc_by_uuid(conn, &CTS_SVC.u, bleOnSvc, nullptr);
+  Serial.printf("ble: reading phone time, rc %d\n", rc);
+  if (rc != 0) bleFailed = true;
 }
 
 class BleCallbacks : public NimBLEServerCallbacks {
@@ -574,10 +620,7 @@ class BleCallbacks : public NimBLEServerCallbacks {
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
     Serial.printf("ble: pairing done, encrypted=%d\n", ci.isEncrypted());
     if (!ci.isEncrypted()) { bleStatus = "Pairing failed"; bleNeedRedraw = true; return; }
-    bleStatus = "Paired, reading time...";
-    bleNeedRedraw = true;
-    bleSvcStart = bleSvcEnd = 0;
-    if (ble_gattc_disc_svc_by_uuid(ci.getConnHandle(), &CTS_SVC.u, bleOnSvc, nullptr) != 0) bleFailed = true;
+    bleReadTime(ci.getConnHandle());
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     Serial.printf("ble: disconnected, reason %d\n", reason);
@@ -606,6 +649,15 @@ void startBlePairing() {
     ok = adv->setScanResponseData(scan) && ok;
     Serial.printf("ble: advert data %s\n", ok ? "ok" : "FAILED");
     bleStarted = true;
+  }
+  // The iPhone stays connected after pairing, so there may be no new connection to wait for.
+  NimBLEServer* server = NimBLEDevice::getServer();
+  if (server->getConnectedCount() > 0) {
+    NimBLEConnInfo ci = server->getPeerInfo((uint8_t)0);
+    Serial.printf("ble: phone already connected, encrypted=%d\n", ci.isEncrypted());
+    if (ci.isEncrypted()) bleReadTime(ci.getConnHandle());
+    else { bleStatus = "Phone connected, pairing..."; NimBLEDevice::startSecurity(ci.getConnHandle()); }
+    return;
   }
   if (!NimBLEDevice::getAdvertising()->start()) {
     bleStatus = "Bluetooth did not start";
@@ -924,9 +976,7 @@ void drawNotSet(const char* msg = nullptr) {
 
 void drawCountdown(const struct tm &t) {
   if (!retY) { drawNotSet(); return; }
-  time_t today = dateAt(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
-  long days = lround(difftime(dateAt(retY, retM, retD), today) / 86400.0);
-  if (days < 0) days = 0;
+  long days = daysToRetirement();
   Serial.printf("countdown: %ld days\n", days);
 
   canvas.setTextDatum(middle_center);
@@ -1082,6 +1132,14 @@ void drawNetList(const char* msg = nullptr) {
 
 void scanNetworks() {
   drawNetList("Scanning...");
+  // The radio refuses to scan while it is busy retrying a network it can't reach (for example
+  // after a router change), so pause the retries during the scan.
+  bool retrying = WiFi.status() != WL_CONNECTED;
+  if (retrying) {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect();
+    delay(200);
+  }
   int n = WiFi.scanNetworks();                // takes a few seconds
   netCount = 0;
   for (int i = 0; i < n && netCount < MAX_NETS; i++) {   // results come strongest first
@@ -1096,8 +1154,12 @@ void scanNetworks() {
     netCount++;
   }
   WiFi.scanDelete();
-  Serial.printf("wifi scan: %d networks\n", netCount);
-  drawNetList(netCount ? nullptr : "No networks found");
+  if (retrying) {                             // go back to trying the saved network
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  }
+  Serial.printf("wifi scan: result %d, %d networks listed\n", n, netCount);
+  drawNetList(netCount ? nullptr : n < 0 ? "Scan failed. Tap Scan to try again." : "No networks found");
 }
 
 void drawWifiScreen() {
